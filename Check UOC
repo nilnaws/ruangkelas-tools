@@ -1,0 +1,153 @@
+// ==UserScript==
+// @name         Ruangguru Admin -> Lengkapi Email dari UOC (file Excel hasil export)
+// @namespace    local.tools
+// @version      1.0
+// @description  Upload file .xlsx hasil export ruangkelas, script mencari email tiap UOC (siswa/guru) di admin lalu mengunduh .xlsx baru dengan kolom email. Token tidak disimpan & tidak dikirim ke mana pun.
+// @match        *://admin-dot-silicon-airlock-153323.appspot.com/*
+// @require      https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js
+// @run-at       document-start
+// @grant        unsafeWindow
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  const W = unsafeWindow;
+  const GW = 'https://gw.ruangguru.com/api/v3/admin/users/all';
+  const CONCURRENCY = 4;
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+  // ---- Tangkap header Authorization dari request milik aplikasi admin (hanya di memori) ----
+  let auth = null;
+  const osh = W.XMLHttpRequest.prototype.setRequestHeader;
+  W.XMLHttpRequest.prototype.setRequestHeader = function (k, v) {
+    if (/^authorization$/i.test(k) && v) auth = v;
+    return osh.apply(this, arguments);
+  };
+  const of = W.fetch;
+  W.fetch = function (input, init) {
+    try {
+      const h = init && init.headers;
+      const v = h && (h instanceof Headers ? h.get('Authorization') : (h.Authorization || h.authorization));
+      if (v) auth = v;
+    } catch (e) {}
+    return of.apply(this, arguments);
+  };
+
+  // ---- UI ----
+  const btn = document.createElement('button');
+  const note = document.createElement('div');
+  const file = document.createElement('input');
+  file.type = 'file'; file.accept = '.xlsx'; file.style.display = 'none';
+
+  function mountUI() {
+    if (!document.body || document.getElementById('rk-email-btn')) return;
+    btn.id = 'rk-email-btn';
+    btn.textContent = 'Lengkapi Email dari Excel';
+    Object.assign(btn.style, {
+      position: 'fixed', bottom: '20px', right: '20px', zIndex: 2147483647,
+      padding: '10px 14px', background: '#1a73e8', color: '#fff', border: 'none',
+      borderRadius: '8px', cursor: 'pointer', font: '600 13px sans-serif',
+      boxShadow: '0 2px 8px rgba(0,0,0,.3)'
+    });
+    Object.assign(note.style, {
+      position: 'fixed', bottom: '64px', right: '20px', zIndex: 2147483647,
+      maxWidth: '320px', padding: '6px 10px', background: 'rgba(0,0,0,.75)', color: '#fff',
+      borderRadius: '6px', font: '12px sans-serif', display: 'none'
+    });
+    btn.onclick = () => {
+      if (!auth) return alert('Belum ada sesi admin yang terbaca.\nBuka menu User > User List (Student), tunggu tabel muncul, lalu klik tombol ini lagi.');
+      file.value = ''; file.click();
+    };
+    file.onchange = () => file.files[0] && run(file.files[0]).catch(e => { status('Gagal: ' + e.message); alert('Gagal: ' + e.message); btn.disabled = false; });
+    document.body.append(note, btn, file);
+  }
+  const status = t => { note.style.display = t ? 'block' : 'none'; note.textContent = t || ''; };
+  // Pasang ulang terus-menerus: aplikasi Angular bisa menghapus elemen yang kita tambahkan
+  setInterval(() => { if (document.body && !document.getElementById('rk-email-btn')) mountUI(); }, 1000);
+
+  // ---- Lookup 1 UOC ----
+  async function lookup(uoc) {
+    for (let i = 0; i < 3; i++) {
+      const r = await of.call(W, `${GW}?cellphone_number=&email=&page=1&page_size=50&role=&unique_order_code=${encodeURIComponent(uoc)}`,
+        { headers: { Authorization: auth } });
+      if (r.status === 401 || r.status === 403) throw new Error('Sesi admin kedaluwarsa/ditolak (' + r.status + '). Refresh halaman admin, buka User List, lalu ulangi.');
+      if (r.status === 200) {
+        const j = await r.json();
+        const items = (j.data && j.data.items) || [];
+        const hit = items.find(x => String(x.unique_order_code).toLowerCase() === String(uoc).toLowerCase());
+        return hit ? (hit.email || '') : '';
+      }
+      await sleep(600 * (i + 1));
+    }
+    return null; // gagal
+  }
+
+  // ---- Proses file ----
+  // kolom UOC di export ruangkelas -> nama kolom email baru
+  const MAP = { 'Kode Siswa': 'Email Siswa', 'Kode Guru': 'Email Guru', 'Kode Unik (uniqueOrderCode)': 'Email' };
+  const splitCodes = v => String(v || '').split('/').map(s => s.trim()).filter(Boolean);
+
+  async function run(f) {
+    btn.disabled = true;
+    status('Membaca file...');
+    const wb = XLSX.read(await f.arrayBuffer(), { type: 'array' });
+
+    // kumpulkan UOC unik
+    const uocs = new Set();
+    const sheets = wb.SheetNames.map(n => ({ n, rows: XLSX.utils.sheet_to_json(wb.Sheets[n], { header: 1, defval: '' }) }));
+    sheets.forEach(s => {
+      const hdr = s.rows[0] || [];
+      hdr.forEach((h, ci) => {
+        if (MAP[h]) s.rows.slice(1).forEach(r => splitCodes(r[ci]).forEach(c => uocs.add(c)));
+      });
+    });
+    if (!uocs.size) { status(''); btn.disabled = false; return alert('Tidak ada kolom Kode Siswa / Kode Guru / Kode Unik di file ini.'); }
+    if (!confirm(`Ditemukan ${uocs.size} UOC unik.\nScript akan mencari emailnya satu per satu di admin (${uocs.size} request).\nLanjut?`)) { status(''); btn.disabled = false; return; }
+
+    // lookup paralel terbatas
+    const list = [...uocs], email = new Map();
+    let i = 0, done = 0, fail = 0;
+    await Promise.all(Array.from({ length: CONCURRENCY }, async () => {
+      while (i < list.length) {
+        const u = list[i++];
+        const e = await lookup(u);
+        if (e === null) fail++; else email.set(u, e);
+        status(`Mencari email ${++done}/${list.length}` + (fail ? ` (gagal ${fail})` : ''));
+      }
+    }));
+
+    // sisipkan kolom email tepat setelah kolom kode
+    const out = XLSX.utils.book_new();
+    let found = 0;
+    sheets.forEach(s => {
+      const hdr = s.rows[0] || [];
+      const cols = hdr.map((h, ci) => MAP[h] ? ci : -1).filter(ci => ci >= 0).sort((a, b) => b - a); // kanan -> kiri
+      cols.forEach(ci => {
+        s.rows.forEach((r, ri) => {
+          const val = ri === 0 ? MAP[hdr[ci]] :
+            splitCodes(r[ci]).map(c => email.get(c) || '').filter(Boolean).join(' / ');
+          if (ri > 0 && val) found++;
+          r.splice(ci + 1, 0, val);
+        });
+      });
+      const ws = XLSX.utils.aoa_to_sheet(s.rows.map(r => r.map(v => (typeof v === 'string' && /^[=+\-@]/.test(v)) ? "'" + v : v)));
+      ws['!cols'] = (s.rows[0] || []).map(h => ({ wch: Math.min(Math.max(String(h).length + 2, 14), 40) }));
+      if (ws['!ref']) ws['!autofilter'] = { ref: ws['!ref'] };
+      XLSX.utils.book_append_sheet(out, ws, s.n);
+    });
+
+    const buf = XLSX.write(out, { bookType: 'xlsx', type: 'array' });
+    const blob = new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = f.name.replace(/\.xlsx$/i, '') + '_email.xlsx';
+    document.body.appendChild(a); a.click();
+    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 5000);
+
+    const notFound = [...email.values()].filter(v => !v).length;
+    status(`Selesai: ${email.size - notFound}/${list.length} UOC punya email` +
+      (notFound ? `, ${notFound} tidak ditemukan` : '') + (fail ? `, ${fail} request gagal` : ''));
+    btn.disabled = false;
+  }
+})();
