@@ -1,0 +1,275 @@
+// ==UserScript==
+// @name         Isi Pembayaran PKS ke Bulk Package (OCR Tesseract)
+// @namespace    local.isi-pembayaran
+// @version      2.0
+// @description  Paste screenshot "Cara Pembayaran" -> OCR Tesseract (di browser, tanpa API key) -> tulis ke AP-AY lewat Apps Script
+// @match        https://docs.google.com/spreadsheets/d/1V3XIIq77GOn3AWcg_ezurnFQmFMtQKXBhz_k533wR5k/*
+// @grant        none
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  const DEFAULT_URL = 'https://script.google.com/macros/s/AKfycbx9KpfQnqNOcO5AHPvsnqKYXE_PZ9RHFZSaF-cXrEShr5as61sYcFnLYXvdq9TuOE2YJQ/exec';
+  const DEFAULT_SECRET = 'wkwkkwkwkkwkwkwkwkkwkwkkoke11111';
+  const cfg = (k, d) => localStorage.getItem('ip_' + k) || d;
+
+  // ==OCR-START==
+  const TESS_BASE = 'https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/';
+  let _tt = null, _worker = null;
+
+  function ttPolicy() {
+    if (_tt) return _tt;
+    _tt = window.trustedTypes
+      ? trustedTypes.createPolicy('ip-ocr', { createScript: s => s, createScriptURL: s => s, createHTML: s => s })
+      : { createScript: s => s, createScriptURL: s => s, createHTML: s => s };
+    return _tt;
+  }
+  const setHTML = (el, s) => { el.innerHTML = ttPolicy().createHTML(s); };  // Sheets mewajibkan Trusted Types
+
+  // Sheets mewajibkan Trusted Types; bungkus Worker + importScripts supaya Tesseract boleh jalan.
+  async function getWorker(onStatus) {
+    if (_worker) return _worker;
+    const tt = ttPolicy();
+    if (!window.Tesseract) {
+      onStatus && onStatus('Mengunduh mesin OCR (sekali saja)...');
+      const lib = await (await fetch(TESS_BASE + 'tesseract.min.js')).text();
+      (0, eval)(tt.createScript(lib));
+    }
+    if (!window.__ipWorkerPatched) {
+      const OW = window.Worker;
+      window.Worker = function (u, o) { return new OW(typeof u === 'string' ? tt.createScriptURL(u) : u, o); };
+      window.Worker.prototype = OW.prototype;
+      window.__ipWorkerPatched = true;
+    }
+    const wsrc = await (await fetch(TESS_BASE + 'worker.min.js')).text();
+    const pre = "const __p=trustedTypes.createPolicy('ipw',{createScriptURL:s=>s});" +
+      "const __i=self.importScripts.bind(self);self.importScripts=(...a)=>__i(...a.map(u=>__p.createScriptURL(u)));\n";
+    const workerPath = URL.createObjectURL(new Blob([pre + wsrc], { type: 'text/javascript' }));
+    onStatus && onStatus('Memuat bahasa Indonesia...');
+    _worker = await Tesseract.createWorker('ind', 1, {
+      workerPath, workerBlobURL: false,
+      logger: m => { if (m.status === 'recognizing text') onStatus && onStatus('Membaca teks... ' + Math.round(m.progress * 100) + '%'); }
+    });
+    return _worker;
+  }
+
+  // perbesar + grayscale supaya teks kecil lebih terbaca
+  async function prepImage(blobOrUrl, target) {
+    const bmp = await createImageBitmap(blobOrUrl instanceof Blob ? blobOrUrl : await (await fetch(blobOrUrl)).blob());
+    const scale = Math.max(1, Math.min(5, (target || 1800) / bmp.width));
+    const c = document.createElement('canvas');
+    c.width = Math.round(bmp.width * scale); c.height = Math.round(bmp.height * scale);
+    const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
+    g.imageSmoothingQuality = 'high'; g.drawImage(bmp, 0, 0, c.width, c.height);
+    const d = g.getImageData(0, 0, c.width, c.height), p = d.data;
+    for (let i = 0; i < p.length; i += 4) { const y = 0.3 * p[i] + 0.59 * p[i + 1] + 0.11 * p[i + 2]; p[i] = p[i + 1] = p[i + 2] = y; }
+    g.putImageData(d, 0, 0);
+    return c;
+  }
+
+  async function ocrImage(blobOrUrl, onStatus, target) {
+    const w = await getWorker(onStatus);
+    const canvas = await prepImage(blobOrUrl, target);
+    const r = await w.recognize(canvas);
+    return r.data.text;
+  }
+
+  // OCR 3x pada skala berbeda; ambil hasil yang paling sering muncul, beri peringatan kalau tidak sepakat.
+  async function ocrConsensus(blobOrUrl, onStatus) {
+    const runs = [], key = r => JSON.stringify(r.parsed.termin);
+    const doRun = async (target, label) => {
+      const text = await ocrImage(blobOrUrl, s => onStatus && onStatus(`[${label}] ${s}`), target);
+      runs.push({ text, parsed: parsePayment(text) });
+    };
+    await doRun(1500, 'bacaan 1'); await doRun(2200, 'bacaan 2');
+    if (key(runs[0]) !== key(runs[1])) await doRun(1000, 'bacaan 3 (penentu)');  // hanya kalau 2 bacaan beda
+    const count = {}; runs.forEach(r => { count[key(r)] = (count[key(r)] || 0) + 1; });
+    const best = runs.slice().sort((a, b) => count[key(b)] - count[key(a)])[0];
+    const warn = best.parsed.warn.slice();
+    if (Object.keys(count).length > 1)
+      warn.push(`Hasil OCR berbeda antar bacaan (${Object.values(count).join(' vs ')}). Cocokkan tanggal & nominal dengan gambar!`);
+    return { text: runs.map((r, i) => `--- percobaan ${i + 1} ---\n${r.text}`).join('\n'), skema: best.parsed.skema, termin: best.parsed.termin, warn };
+  }
+
+  const MONTHS = ['januari', 'februari', 'maret', 'april', 'mei', 'juni', 'juli', 'agustus', 'september', 'oktober', 'november', 'desember'];
+  function lev(a, b) {
+    const m = a.length, n = b.length, d = Array.from({ length: m + 1 }, (_, i) => [i, ...Array(n).fill(0)]);
+    for (let j = 1; j <= n; j++) d[0][j] = j;
+    for (let i = 1; i <= m; i++) for (let j = 1; j <= n; j++)
+      d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    return d[m][n];
+  }
+  function monthNo(w) {
+    w = w.toLowerCase().replace(/[^a-z]/g, '');
+    let best = -1, bd = 99;
+    MONTHS.forEach((m, i) => { const d = lev(w, m); if (d < bd) { bd = d; best = i; } });
+    return bd <= Math.max(1, Math.floor(MONTHS[best].length / 3)) ? best + 1 : 0;
+  }
+  const fixDigits = s => s.replace(/[oO]/g, '0').replace(/[lI|]/g, '1');
+  function findDates(t) {  // semua "dd NamaBulan yyyy"
+    const out = [], re = /([0-9oOlI|]{1,2})\s+([A-Za-z]{3,10})\s+([0-9oOlI|]{4})/g;
+    let m;
+    while ((m = re.exec(t))) {
+      const mo = monthNo(m[2]); if (!mo) continue;
+      const dd = +fixDigits(m[1]), yy = +fixDigits(m[3]);
+      if (dd < 1 || dd > 31 || yy < 2000 || yy > 2100) continue;
+      out.push({ idx: m.index, iso: `${yy}-${String(mo).padStart(2, '0')}-${String(dd).padStart(2, '0')}` });
+    }
+    return out;
+  }
+  function findRp(t) {  // semua "Rp. 1.234.567" -> angka
+    const out = [], re = /R[pP]\s*[.,]?\s*([0-9oOlI.,]{4,})/g;
+    let m;
+    while ((m = re.exec(t))) {
+      const n = parseInt(fixDigits(m[1]).replace(/[^\d]/g, ''), 10);
+      if (n >= 1000) out.push({ idx: m.index, n });
+    }
+    return out;
+  }
+  // teks OCR -> {skema, termin:[{tanggal:'YYYY-MM-DD', nominal}], warn:[]}
+  function parsePayment(raw) {
+    const t = raw.replace(/\r/g, '').replace(/[ \t]+/g, ' ').replace(/\n+/g, ' ');
+    const warn = [];
+    const ORD = '(?:pertama|kedua|ketiga|keempat|kelima|per\\w{3,5}|ke\\w{3,6})';
+    // penanda tiap termin: "Cicilan kedua", "Tahap pertama", "Termin ketiga", "Angsuran keempat" (toleran salah baca OCR)
+    const MARK = new RegExp('(?:c[il1]c[il1]l?a\\w?|tah[ao]p|termin|angsuran)\\s+' + ORD + '\\b', 'gi');
+    const marks = [...t.matchAll(MARK)].filter(m => !/^termin\s+per/i.test(m[0]) || /pertama/i.test(m[0]));
+    if (/cicil|angsur/i.test(t) || marks.length >= 2) {
+      const termin = [];
+      marks.forEach((m, i) => {
+        const chunk = t.slice(m.index, i + 1 < marks.length ? marks[i + 1].index : t.length);
+        const rp = findRp(chunk)[0], dt = findDates(chunk).pop();
+        if (!rp || !dt) warn.push(`Cicilan ${i + 1}: ${!rp ? 'nominal' : 'tanggal'} tidak terbaca`);
+        else if (dt && i > 0 && termin[i - 1].tanggal && dt.iso <= termin[i - 1].tanggal) warn.push(`Cicilan ${i + 1}: tanggal tidak berurutan, cek gambar`);
+        termin.push({ tanggal: dt ? dt.iso : null, nominal: rp ? rp.n : null });
+      });
+      const claimed = /(?:sebanyak|sebanyak:?)\s*(\d)\s*(?:kali|x)/i.exec(t);
+      if (claimed && +claimed[1] !== termin.length) warn.push(`Teks bilang ${claimed[1]} kali, tapi terbaca ${termin.length} cicilan - cek manual`);
+      if (!termin.length) warn.push('Daftar cicilan tidak terbaca');
+      return { skema: 'cicilan', termin: termin.slice(0, 5), warn };
+    }
+    const dt = findDates(t)[0];
+    const eq = /=\s*R[pP]\s*[.,]?\s*([0-9oOlI.,]{4,})/.exec(t);          // "41 Akun x Rp. 95.500 = Rp. 3.915.500"
+    let nominal = eq ? parseInt(fixDigits(eq[1]).replace(/[^\d]/g, ''), 10) : (findRp(t).pop() || {}).n;
+    if (!dt) warn.push('Tanggal tidak terbaca');
+    if (!nominal) warn.push('Nominal tidak terbaca');
+    // cek silang: "41 Akun x Rp. 95.500 = total"
+    const calc = /(\d{1,4})\s*akun\s*[xX×]\s*R[pP]\s*[.,]?\s*([0-9oOlI.,]{3,})/i.exec(t);
+    if (calc && nominal) {
+      const prod = +fixDigits(calc[1]) * parseInt(fixDigits(calc[2]).replace(/[^\d]/g, ''), 10);
+      if (prod !== nominal) warn.push(`Nominal ${nominal} tidak sama dengan ${calc[1]} akun x harga satuan (${prod}) - cek manual`);
+    }
+    return { skema: 'lunas', termin: [{ tanggal: dt ? dt.iso : null, nominal: nominal || null }], warn };
+  }
+  // ==OCR-END==
+
+  // ---------- UI ----------
+  let img = null; // Blob
+  let termin = [];
+  const box = document.createElement('div');
+  box.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:99999;width:330px;background:#fff;border:1px solid #888;border-radius:8px;box-shadow:0 2px 12px rgba(0,0,0,.3);font:13px Arial;color:#222';
+  setHTML(box, `
+    <div id="ip-head" style="padding:6px 10px;background:#1a73e8;color:#fff;border-radius:8px 8px 0 0;cursor:pointer;display:flex;justify-content:space-between">
+      <b>Isi Pembayaran PKS</b><span><span id="ip-cfg" title="Pengaturan">⚙</span> <span id="ip-tog">▾</span></span></div>
+    <div id="ip-body" style="padding:10px">
+      <input id="ip-doc" placeholder="No Document / Deal Serial (mis. COM/TRACKER/19)" style="width:100%;box-sizing:border-box;padding:5px;margin-bottom:6px">
+      <div id="ip-drop" tabindex="0" style="border:2px dashed #aaa;border-radius:6px;padding:10px;text-align:center;color:#666;min-height:50px;outline:none">
+        Tekan <b>Ctrl+V</b> untuk paste screenshot<br>(atau drag-drop gambar)</div>
+      <button id="ip-clip" style="margin-top:6px;width:100%;padding:5px">📋 Tempel gambar dari clipboard</button>
+      <button id="ip-read" style="margin:8px 0;width:100%;padding:6px">Baca gambar</button>
+      <div id="ip-res"></div>
+      <button id="ip-go" style="display:none;width:100%;padding:6px;background:#188038;color:#fff;border:0;border-radius:4px">Isi ke sheet</button>
+      <div id="ip-msg" style="margin-top:6px;white-space:pre-wrap"></div>
+      <details style="margin-top:6px"><summary style="cursor:pointer;color:#666">Teks hasil OCR</summary><pre id="ip-raw" style="white-space:pre-wrap;font-size:11px;max-height:120px;overflow:auto"></pre></details>
+    </div>`);
+  document.body.appendChild(box);
+  const $ = (id) => box.querySelector('#' + id);
+  const msg = (t, err) => { $('ip-msg').style.color = err ? '#c5221f' : '#188038'; $('ip-msg').textContent = t; };
+
+  $('ip-head').onclick = (e) => {
+    if (e.target.id === 'ip-cfg') return;
+    const b = $('ip-body'); const open = b.style.display !== 'none';
+    b.style.display = open ? 'none' : 'block'; $('ip-tog').textContent = open ? '▸' : '▾';
+  };
+  $('ip-cfg').onclick = () => {
+    const u = prompt('URL Apps Script Web App (/exec):', cfg('gasUrl', DEFAULT_URL)); if (u !== null) localStorage.setItem('ip_gasUrl', u.trim());
+    const s = prompt('SECRET (sama dengan di Code.gs):', cfg('secret', DEFAULT_SECRET)); if (s !== null) localStorage.setItem('ip_secret', s.trim());
+  };
+
+  function setImage(file) {
+    img = file;
+    const url = URL.createObjectURL(file);
+    setHTML($('ip-drop'), `<img src="${url}" style="max-width:100%;max-height:120px">`);
+    setHTML($('ip-res'), ''); $('ip-go').style.display = 'none'; $('ip-raw').textContent = ''; msg('');
+  }
+  // Ctrl+V di mana saja selama panel terbuka (listener capture, mengalahkan penanganan paste milik Sheets).
+  // Hanya aktif kalau clipboard berisi GAMBAR; paste teks/sel biasa tidak diganggu.
+  window.addEventListener('paste', (e) => {
+    if ($('ip-body').style.display === 'none') return;
+    const f = [...(e.clipboardData?.items || [])].find(i => i.type.startsWith('image/'));
+    if (!f) return;
+    e.preventDefault(); e.stopImmediatePropagation();
+    setImage(f.getAsFile());
+  }, true);
+  $('ip-clip').onclick = async () => {  // cadangan: baca clipboard lewat tombol
+    try {
+      for (const it of await navigator.clipboard.read()) {
+        const type = it.types.find(t => t.startsWith('image/'));
+        if (type) return setImage(await it.getType(type));
+      }
+      msg('Clipboard tidak berisi gambar. Copy dulu gambarnya (mis. Win+Shift+S).', true);
+    } catch (e) { msg('Tidak bisa baca clipboard (' + (e.message || e) + '). Coba Ctrl+V atau drag-drop.', true); }
+  };
+  $('ip-drop').addEventListener('dragover', (e) => e.preventDefault());
+  $('ip-drop').addEventListener('drop', (e) => {
+    e.preventDefault(); const f = e.dataTransfer.files[0]; if (f && f.type.startsWith('image/')) setImage(f);
+  });
+
+  const isoToDmy = (s) => s ? s.split('-').reverse().join('/') : '';
+  const dmyToIso = (s) => { const m = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(s.trim()); return m ? `${m[3]}-${m[2].padStart(2, '0')}-${m[1].padStart(2, '0')}` : null; };
+
+  $('ip-read').onclick = async () => {
+    if (!img) return msg('Paste screenshot dulu.', true);
+    $('ip-read').disabled = true; msg('Menyiapkan OCR...');
+    try {
+      const d = await ocrConsensus(img, (s) => msg(s));
+      $('ip-raw').textContent = d.text;
+      termin = d.termin;
+      renderTermin(d.skema);
+      msg(d.warn.length ? '⚠ ' + d.warn.join('\n⚠ ') + '\nIsi/perbaiki manual di kolom lalu klik "Isi ke sheet".'
+                        : 'Cek hasil, perbaiki kalau perlu, lalu klik "Isi ke sheet".', d.warn.length > 0);
+    } catch (e) { msg('Gagal OCR: ' + (e.message || e), true); }
+    $('ip-read').disabled = false;
+  };
+
+  function renderTermin(skema) {
+    setHTML($('ip-res'), `<div style="margin-bottom:4px"><b>${skema === 'lunas' ? 'Lunas' : 'Cicilan'}</b> — tanggal (dd/mm/yyyy) & nominal:</div>` +
+      termin.map((t, i) => `<div style="display:flex;gap:4px;margin-bottom:3px"><span style="width:18px">${i + 1}.</span>
+        <input data-d="${i}" value="${isoToDmy(t.tanggal)}" style="width:90px;padding:3px">
+        <input data-n="${i}" value="${t.nominal ?? ''}" style="flex:1;padding:3px"></div>`).join(''));
+    $('ip-go').style.display = 'block';
+  }
+
+  $('ip-go').onclick = async () => {
+    const url = cfg('gasUrl', DEFAULT_URL), secret = cfg('secret', DEFAULT_SECRET);
+    const doc = $('ip-doc').value.trim();
+    if (!doc) return msg('Isi No Document dulu.', true);
+    const out = [];
+    for (let i = 0; i < termin.length; i++) {
+      const tgl = dmyToIso($('ip-res').querySelector(`[data-d="${i}"]`).value);
+      const nom = Number(String($('ip-res').querySelector(`[data-n="${i}"]`).value).replace(/[^\d]/g, ''));
+      if (!tgl || !nom) return msg(`Termin ${i + 1}: tanggal/nominal tidak valid.`, true);
+      out.push({ tanggal: tgl, nominal: nom });
+    }
+    msg('Menulis ke sheet... (Apps Script bisa butuh sampai 1-2 menit, tunggu saja)');
+    try {
+      const ac = new AbortController(); const to = setTimeout(() => ac.abort(), 180000);
+      const r = await fetch(url, { method: 'POST', signal: ac.signal, headers: { 'content-type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ secret, doc, termin: out }) });
+      clearTimeout(to);
+      const j = JSON.parse(await r.text());
+      if (!j.ok) throw new Error(j.error);
+      msg(`✓ Terisi di baris ${j.rows[0]}–${j.rows[j.rows.length - 1]} (${j.rows.length} baris).\nLihat kolom AP–AY.`);
+    } catch (e) { msg('Gagal: ' + (e.name === 'AbortError' ? 'tidak ada respons dari Apps Script dalam 3 menit' : (e.message || e)), true); }
+  };
+})();
