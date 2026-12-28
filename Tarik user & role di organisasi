@@ -1,0 +1,167 @@
+// ==UserScript==
+// @name         Sirogu - Export User & Role
+// @namespace    sirogu-export
+// @version      1.1.0
+// @description  Export user dan role organisasi ke Google Sheets baru (satu baris per user)
+// @match        https://organization.sirogu.com/*
+// @grant        GM_setClipboard
+// @grant        GM_openInTab
+// @run-at       document-idle
+// ==/UserScript==
+
+(() => {
+  'use strict';
+
+  const BTN_ID = 'export-user-role-btn';
+  const LABEL = 'Export User & Role';
+  const currentOrg = () => location.pathname.match(/^\/organization\/(ORG-[A-Z0-9]+)/i)?.[1];
+
+  async function getOk(url) {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`${res.status} saat GET ${url}`);
+    return res;
+  }
+
+  // Format __data.json SvelteKit: array datar, tiap nilai menunjuk ke indeks lain.
+  function unflatten(data) {
+    const seen = new Map();
+    const get = (i) => {
+      if (i < 0) return undefined;
+      if (seen.has(i)) return seen.get(i);
+      const v = data[i];
+      if (v === null || typeof v !== 'object') return v;
+      if (Array.isArray(v) && typeof v[0] === 'string') return v[1]; // tipe khusus, mis. Date
+      const out = Array.isArray(v) ? [] : {};
+      seen.set(i, out);
+      for (const [k, idx] of Object.entries(v)) out[k] = get(idx);
+      return out;
+    };
+    return get(0);
+  }
+
+  async function getDealPage(org, page) {
+    const res = await getOk(`/organization/${org}/deal/__data.json?page=${page}`);
+    const json = JSON.parse((await res.text()).split('\n')[0]);
+    const node = (json.nodes || [])
+      .filter((n) => n?.type === 'data')
+      .map((n) => unflatten(n.data))
+      .find((d) => d.deals);
+    if (!node) throw new Error('Data deal tidak ditemukan. Sesi login habis?');
+    return node;
+  }
+
+  async function collect(org) {
+    const deals = [];
+    for (let page = 1, total = 1; page <= total; page++) {
+      const data = await getDealPage(org, page);
+      deals.push(...data.deals);
+      total = data.pagination?.totalPage || 1;
+    }
+
+    const rows = [];
+    const failed = [];
+    const invoices = [...new Set(deals.map((d) => d.invoiceSerial).filter(Boolean))];
+    for (const invoiceSerial of invoices) {
+      try {
+        const qs = new URLSearchParams({ organizationSerial: org, invoiceSerial });
+        const res = await getOk(`/api/proxy/rg-organization/organization/deal/assignment?${qs}`);
+        const json = await res.json();
+        if (json.status !== 'success') throw new Error(json.message || json.status);
+        for (const pkg of json.data?.packages || []) {
+          for (const u of pkg.assignedUsers || []) {
+            rows.push({
+              organizationSerial: org,
+              invoiceSerial,
+              packageSerial: pkg.packageSerial,
+              packageName: pkg.packageName,
+              itemSerial: pkg.itemSerial,
+              name: u.name,
+              email: u.email,
+              role: u.role,
+              attributionEmail: u.attributionEmail,
+            });
+          }
+        }
+      } catch (e) {
+        failed.push(`${invoiceSerial}: ${e.message}`);
+      }
+    }
+    return { rows, failed };
+  }
+
+  // Satu baris per email; nilai yang berbeda dipisah "; "
+  const COLS = ['organizationSerial', 'name', 'email', 'role', 'invoiceSerial', 'packageSerial',
+    'packageName', 'itemSerial', 'attributionEmail'];
+
+  function mergeByUser(rows) {
+    const byUser = new Map();
+    rows.forEach((r, i) => {
+      const email = String(r.email || '').trim().toLowerCase();
+      const key = email || `tanpa-email-${i}`;
+      if (!byUser.has(key)) byUser.set(key, Object.fromEntries(COLS.map((c) => [c, new Set()])));
+      for (const c of COLS) {
+        const v = String((c === 'email' ? email : r[c]) ?? '').trim();
+        if (v) byUser.get(key)[c].add(v);
+      }
+    });
+    return [...byUser.values()].map((u) =>
+      Object.fromEntries(COLS.map((c) => [c, [...u[c]].join('; ')])));
+  }
+
+  // Teks berpemisah tab: saat di-paste, Sheets membaginya ke kolom dan baris.
+  function toTsv(users) {
+    const cell = (v) => {
+      let s = String(v ?? '').replace(/[\t\r\n]+/g, ' ');
+      if (/^[=+\-@"]/.test(s)) s = `'${s}`; // jangan dibaca sebagai formula / kutipan
+      return s;
+    };
+    return [COLS.join('\t'), ...users.map((u) => COLS.map((c) => cell(u[c])).join('\t'))].join('\n');
+  }
+
+  async function run(btn) {
+    const org = currentOrg();
+    if (!org) return;
+    btn.disabled = true;
+    btn.textContent = 'Mengambil data...';
+    try {
+      const { rows, failed } = await collect(org);
+      if (!rows.length && !failed.length) {
+        alert(`Tidak ada user yang di-assign di ${org}.`);
+        return;
+      }
+      const users = mergeByUser(rows);
+      if (users.length) GM_setClipboard(toTsv(users), 'text');
+      alert(`${org}: ${users.length} user sudah di-copy.` +
+        (users.length ? '\n\nKlik OK, lalu di spreadsheet baru klik sel A1 dan tekan Ctrl+V.' : '') +
+        (failed.length ? `\n\nDATA TIDAK LENGKAP, invoice gagal:\n${failed.join('\n')}` : ''));
+      if (users.length) GM_openInTab('https://sheets.new', { active: true });
+    } catch (e) {
+      alert(`Export gagal: ${e.message}`);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = LABEL;
+    }
+  }
+
+  // Situsnya SPA, jadi tombol dicek berkala mengikuti perpindahan halaman.
+  function syncButton() {
+    let btn = document.getElementById(BTN_ID);
+    if (!currentOrg()) {
+      btn?.remove();
+      return;
+    }
+    if (btn) return;
+    btn = document.createElement('button');
+    btn.id = BTN_ID;
+    btn.type = 'button';
+    btn.textContent = LABEL;
+    btn.style.cssText = 'position:fixed;right:20px;bottom:20px;z-index:99999;padding:12px 18px;' +
+      'background:#155dfc;color:#fff;border:0;border-radius:8px;font:600 14px sans-serif;' +
+      'box-shadow:0 4px 12px rgba(0,0,0,.25);cursor:pointer';
+    btn.addEventListener('click', () => run(btn));
+    document.body.appendChild(btn);
+  }
+
+  syncButton();
+  setInterval(syncButton, 1000);
+})();
